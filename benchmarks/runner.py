@@ -1,9 +1,17 @@
-"""Benchmark runner — compares Baseline RAG, HuRag Vector, and HuRag Full.
+"""Benchmark runner — compares Baseline RAG, HuRag Vector, HuRag Full, and PageIndex.
 
 The runner sets up an in-process environment (no server required):
   - KeywordEmbedder    : deterministic embedder (no ML model needed)
   - BaselineRetriever  : raw-text vector search
   - HybridRetriever    : enriched-note vector search ± graph BFS
+  - PageIndexRetriever : hierarchical tree-index, vectorless navigation
+
+Systems compared:
+    Baseline RAG  — embeds raw source text, cosine similarity retrieval
+    HuRag Vector  — embeds enriched notes, cosine similarity retrieval
+    HuRag Full    — enriched notes + BFS graph expansion
+    PageIndex     — builds a topic-hierarchy tree; navigates by title/concept
+                    scoring (no vector store at query time)
 
 Usage:
     python -m benchmarks.runner
@@ -27,13 +35,14 @@ from typing import Any, Dict, List, Optional
 
 from benchmarks.baseline_rag import BaselineRetriever, make_baseline_retriever
 from benchmarks.dataset import (
-    BENCHMARK_QUESTIONS,
-    CORPUS_PASSAGES,
+    ALL_BENCHMARK_QUESTIONS,
+    ALL_CORPUS_PASSAGES,
     BenchmarkQuestion,
     CorpusPassage,
 )
 from benchmarks.embedder import KeywordEmbedder
 from benchmarks.metrics import aggregate_results, compute_retrieval_metrics
+from benchmarks.page_index import PageIndexRetriever, make_page_index_retriever
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +87,7 @@ async def build_environment(
         3. Populate HuRag VectorStore with enriched-note embeddings
         4. Build HuRag knowledge graph from passage concepts/relationships
         5. Persist notes in SQLite for HybridRetriever to load
+        6. Build PageIndex hierarchical tree from passages
 
     All LLM calls are bypassed — notes are pre-built from dataset metadata.
     """
@@ -95,7 +105,7 @@ async def build_environment(
         data_dir = tempfile.mkdtemp(prefix="hurag_bench_")
 
     if passages is None:
-        passages = CORPUS_PASSAGES
+        passages = ALL_CORPUS_PASSAGES
 
     embedder = KeywordEmbedder()
 
@@ -204,9 +214,13 @@ async def build_environment(
         graph_hops=2,
     )
 
+    # ── 7. Build PageIndex tree (vectorless, no LLM needed) ──────────────────
+    page_index_retriever = make_page_index_retriever(passages)
+
     return {
         "baseline_retriever": baseline_retriever,
         "hybrid_retriever": hybrid_retriever,
+        "page_index_retriever": page_index_retriever,
         "embedder": embedder,
     }
 
@@ -216,22 +230,24 @@ async def build_environment(
 # ---------------------------------------------------------------------------
 
 class BenchmarkRunner:
-    """Runs the benchmark comparing Baseline RAG, HuRag Vector, HuRag Full."""
+    """Runs the benchmark comparing Baseline RAG, HuRag Vector, HuRag Full, and PageIndex."""
 
-    SYSTEMS = ["Baseline RAG", "HuRag Vector", "HuRag Full"]
+    SYSTEMS = ["Baseline RAG", "HuRag Vector", "HuRag Full", "PageIndex"]
 
     def __init__(
         self,
         baseline_retriever: BaselineRetriever,
         hybrid_retriever: Any,  # HybridRetriever
+        page_index_retriever: PageIndexRetriever,
         embedder: KeywordEmbedder,
         questions: Optional[List[BenchmarkQuestion]] = None,
         top_k: int = 5,
     ):
         self._baseline = baseline_retriever
         self._hurag = hybrid_retriever
+        self._page_index = page_index_retriever
         self._embedder = embedder
-        self._questions = questions or BENCHMARK_QUESTIONS
+        self._questions = questions or ALL_BENCHMARK_QUESTIONS
         self._top_k = top_k
 
     async def run(self) -> BenchmarkReport:
@@ -307,6 +323,20 @@ class BenchmarkRunner:
             requires_graph=question.requires_graph,
         ))
 
+        # ── PageIndex (hierarchical tree navigation, no vectors) ─────────────
+        t0 = time.perf_counter()
+        pi_result = self._page_index.retrieve(question.query, top_k=self._top_k)
+        pi_latency = (time.perf_counter() - t0) * 1000.0
+
+        results.append(QueryResult(
+            question_id=question.id,
+            system_name="PageIndex",
+            retrieved_ids=pi_result.retrieved_ids,
+            metrics=compute_retrieval_metrics(pi_result.retrieved_ids, question.relevant_ids),
+            latency_ms=pi_latency,
+            requires_graph=question.requires_graph,
+        ))
+
         return results
 
     # ── Reporting ─────────────────────────────────────────────────────────────
@@ -314,21 +344,25 @@ class BenchmarkRunner:
     def print_report(self, report: BenchmarkReport) -> None:
         """Print a formatted comparison table to stdout."""
         K_VALUES = [1, 3, 5]
-        print("\n" + "=" * 72)
-        print("  HuRag Benchmark Results")
-        print("=" * 72)
+        W = 80
+        print("\n" + "=" * W)
+        print("  HuRag Benchmark Results  (Baseline | HuRag Vector | HuRag Full | PageIndex)")
+        print("=" * W)
 
         # Per-question breakdown
-        print("\n── Per-question detail (Recall@5 / Precision@5 / MRR) ──────────────")
-        header = f"{'Question':<28} {'System':<18} {'R@5':>6} {'P@5':>6} {'MRR':>6} {'ms':>7}"
+        print("\n── Per-question detail (Recall@5 / Precision@5 / MRR) ──────────────────────")
+        header = f"{'Question':<26} {'System':<18} {'R@5':>6} {'P@5':>6} {'MRR':>6} {'ms':>7}"
         print(header)
-        print("-" * 72)
+        print("-" * W)
         prev_q = ""
         for r in report.per_query:
             q_label = r.question_id if r.question_id != prev_q else ""
-            graph_flag = " *" if r.requires_graph and r.system_name == "HuRag Full" else "  "
+            graph_flag = (
+                " *" if r.requires_graph and r.system_name in ("HuRag Full", "PageIndex")
+                else "  "
+            )
             print(
-                f"{q_label:<28} {r.system_name:<18}"
+                f"{q_label:<26} {r.system_name:<18}"
                 f" {r.metrics.get('recall@5', 0):.3f}"
                 f" {r.metrics.get('precision@5', 0):.3f}"
                 f" {r.metrics.get('mrr', 0):.3f}"
@@ -337,34 +371,61 @@ class BenchmarkRunner:
             )
             prev_q = r.question_id
 
-        # Aggregate table
-        print("\n── Aggregate (averaged over all questions) ──────────────────────────")
-        col_w = 14
-        header2 = f"{'System':<20}" + "".join(
-            f"{'P@'+str(k):>{col_w}}" for k in K_VALUES
+        # Overall aggregate table
+        print("\n── Aggregate — all questions ────────────────────────────────────────────────")
+        self._print_aggregate_table(report, report.per_query, K_VALUES, W)
+
+        # PageIndex-specific section: hierarchical questions
+        hier_qids = {
+            "q_cnn_architecture", "q_rnn_sequential", "q_evaluation_metrics",
+            "q_crossval_limited_data", "q_dl_training_complete", "q_regularization_techniques",
+        }
+        hier_results = [r for r in report.per_query if r.question_id in hier_qids]
+        if hier_results:
+            print("\n── Hierarchical questions (PageIndex advantage domain) ───────────────────────")
+            self._print_aggregate_table(report, hier_results, K_VALUES, W)
+
+        # Original questions only
+        orig_results = [r for r in report.per_query if r.question_id not in hier_qids]
+        if orig_results:
+            print("\n── Original questions only ──────────────────────────────────────────────────")
+            self._print_aggregate_table(report, orig_results, K_VALUES, W)
+
+        print("\n  * = question benefits from structural / graph traversal")
+        print("=" * W + "\n")
+
+    def _print_aggregate_table(
+        self,
+        report: BenchmarkReport,
+        subset: list,
+        k_values: list,
+        width: int,
+    ) -> None:
+        """Print an aggregate metrics table for a subset of per_query results."""
+        col_w = 10
+        header = f"{'System':<18}" + "".join(
+            f"{'P@'+str(k):>{col_w}}" for k in k_values
         ) + "".join(
-            f"{'R@'+str(k):>{col_w}}" for k in K_VALUES
-        ) + f"{'NDCG@5':>{col_w}} {'MRR':>{col_w}} {'ms':>{col_w}}"
-        print(header2)
-        print("-" * (20 + col_w * (len(K_VALUES) * 2 + 2) + col_w))
+            f"{'R@'+str(k):>{col_w}}" for k in k_values
+        ) + f"{'NDCG@5':>{col_w}}{'MRR':>{col_w}}{'ms':>{col_w}}"
+        print(header)
+        print("-" * width)
 
         for system in self.SYSTEMS:
-            agg = report.aggregate.get(system, {})
-            row = f"{system:<20}"
-            for k in K_VALUES:
+            sys_rows = [r for r in subset if r.system_name == system]
+            if not sys_rows:
+                continue
+            agg = aggregate_results([r.metrics for r in sys_rows])
+            row = f"{system:<18}"
+            for k in k_values:
                 row += f"{agg.get(f'precision@{k}', 0):>{col_w}.3f}"
-            for k in K_VALUES:
+            for k in k_values:
                 row += f"{agg.get(f'recall@{k}', 0):>{col_w}.3f}"
             row += f"{agg.get('ndcg@5', 0):>{col_w}.3f}"
             row += f"{agg.get('mrr', 0):>{col_w}.3f}"
-            # avg latency
-            sys_queries = [r for r in report.per_query if r.system_name == system]
-            avg_ms = sum(r.latency_ms for r in sys_queries) / len(sys_queries) if sys_queries else 0
+            avg_ms = sum(r.latency_ms for r in sys_rows) / len(sys_rows)
             row += f"{avg_ms:>{col_w}.1f}"
             print(row)
-
-        print("\n  * = question benefits from graph traversal")
-        print("=" * 72 + "\n")
 
 
 # ---------------------------------------------------------------------------
