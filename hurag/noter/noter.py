@@ -77,7 +77,7 @@ class NoteGenerator:
                 LLMMessage(role="system", content=NOTE_GENERATION_SYSTEM),
                 LLMMessage(role="user", content=prompt),
             ],
-            temperature=0.1,
+            temperature=1.0,
             max_tokens=1024,
             response_format="json",
         )

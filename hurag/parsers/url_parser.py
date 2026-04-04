@@ -28,8 +28,20 @@ class URLParser:
             try:
                 html = await self._fetch_playwright(source)
                 text, metadata = self._extract(html, final_url)
-            except Exception:
-                pass  # Playwright not installed or failed — use what we have
+            except Exception as e:
+                # Playwright not installed or failed — log and use what we have
+                import logging
+                logging.getLogger(__name__).debug(
+                    "Playwright fallback failed for %s: %s", source, str(e)
+                )
+
+        # Warn if extraction yielded very little content
+        if len(text) < 50:
+            import logging
+            logging.getLogger(__name__).warning(
+                "URL extraction yielded minimal content (%d chars) for %s",
+                len(text), source
+            )
 
         blocks = [PageBlock(text=text)]
         return ParsedDocument(

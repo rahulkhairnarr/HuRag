@@ -105,10 +105,19 @@ class SQLiteDB:
 
     async def upsert_document(self, doc: SourceDocument) -> None:
         await self._conn.execute(
-            """INSERT OR REPLACE INTO documents
+            """INSERT INTO documents
                (id, title, source_type, source_path, content_hash,
                 total_chunks, status, error_message, metadata_json)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET
+                   title=excluded.title,
+                   source_type=excluded.source_type,
+                   source_path=excluded.source_path,
+                   content_hash=excluded.content_hash,
+                   total_chunks=excluded.total_chunks,
+                   status=excluded.status,
+                   error_message=excluded.error_message,
+                   metadata_json=excluded.metadata_json""",
             (
                 doc.id, doc.title, doc.source_type, doc.source_path,
                 doc.content_hash, doc.total_chunks, doc.status,

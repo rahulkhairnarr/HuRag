@@ -11,6 +11,7 @@ Token counting uses tiktoken cl100k_base (same tokenizer as GPT-4 / Claude).
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import List, Optional
 
@@ -18,6 +19,9 @@ import tiktoken
 
 from hurag.models.document import Chunk
 from hurag.parsers.base import PageBlock
+
+
+logger = logging.getLogger(__name__)
 
 
 def _get_tokenizer():
@@ -69,13 +73,22 @@ class SemanticChunker:
 
         # Group blocks that can be merged together
         groups = self._group_blocks(blocks)
+        logger.debug(
+            "chunk_blocks: document_id=%s, input_blocks=%d, groups=%d",
+            document_id, len(blocks), len(groups)
+        )
 
-        for group in groups:
+        for group_idx, group in enumerate(groups):
             group_text = "\n\n".join(b.text for b in group)
+            group_text_len = len(group_text)
             page_number = group[0].page_number
             heading_path = group[0].heading_path
 
             group_chunks = self._chunk_text(group_text)
+            logger.debug(
+                "chunk_blocks: group=%d, text_len=%d, chunks_produced=%d, heading=%s",
+                group_idx, group_text_len, len(group_chunks), heading_path
+            )
             char_offset = 0
             for text in group_chunks:
                 if not text.strip():
@@ -127,6 +140,11 @@ class SemanticChunker:
         current: List[str] = []
         current_tokens = 0
 
+        logger.debug(
+            "_chunk_text: text_len=%d, sentences=%d, min_tokens=%d, target=%d, max=%d",
+            len(text), len(sentences), self.min_tokens, self.target_tokens, self.max_tokens
+        )
+
         for sentence in sentences:
             s_tokens = _count_tokens(sentence, enc)
 
@@ -156,6 +174,7 @@ class SemanticChunker:
         elif current:
             chunks.append(" ".join(current))
 
+        logger.debug("_chunk_text: produced %d chunks from %d sentences", len(chunks), len(sentences))
         return chunks
 
     def _get_overlap(self, sentences: List[str], enc) -> List[str]:

@@ -77,15 +77,24 @@ class LiteLLMProvider:
         max_tokens: int = 2048,
     ) -> AsyncIterator[str]:
         lm_messages = _to_litellm_messages(messages)
-        response = await acompletion(
-            model=self._model,
-            messages=lm_messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True,
-            **self._kwargs,
-        )
-        async for chunk in response:
-            delta = chunk.choices[0].delta
-            if delta and delta.content:
-                yield delta.content
+        try:
+            response = await acompletion(
+                model=self._model,
+                messages=lm_messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+                **self._kwargs,
+            )
+            async for chunk in response:
+                delta = chunk.choices[0].delta
+                if delta and delta.content:
+                    yield delta.content
+        except litellm.RateLimitError:
+            raise
+        except Exception as e:
+            # MidStreamFallbackError wraps RateLimitError as its cause
+            cause = getattr(e, "original_exception", None) or getattr(e, "__cause__", None)
+            if isinstance(cause, litellm.RateLimitError):
+                raise cause from e
+            raise

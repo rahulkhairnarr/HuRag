@@ -142,14 +142,22 @@ class IngestPipeline:
             logger.info("Document already indexed: %s", existing.id)
             return {"job_id": None, "document_id": existing.id, "status": "already_indexed"}
 
-        # Create document record
-        doc = SourceDocument(
-            title=title,
-            source_type=source_type,
-            source_path=source_path,
-            content_hash=content_hash,
-            status="pending",
-        )
+        # Create or reuse document record (same content_hash = same document)
+        if existing:
+            doc = existing
+            doc.title = title
+            doc.source_type = source_type
+            doc.source_path = source_path
+            doc.status = "pending"
+            doc.error_message = None
+        else:
+            doc = SourceDocument(
+                title=title,
+                source_type=source_type,
+                source_path=source_path,
+                content_hash=content_hash,
+                status="pending",
+            )
         await self._db.upsert_document(doc)
         await self._db.create_job(job_id, doc.id)
         await self._db.update_job(job_id, "running", 0, "parsing")
@@ -158,6 +166,21 @@ class IngestPipeline:
             # ── Step 1: Parse ─────────────────────────────────────────────────
             parsed = await self._parse(source, source_type, title, extra)
             doc.metadata = parsed.metadata
+            
+            # Validate parsed content is not empty
+            raw_text_length = len(parsed.raw_text or "")
+            num_blocks = len(parsed.blocks or [])
+            logger.info(
+                "Parsed document: text_len=%d blocks=%d source_type=%s",
+                raw_text_length, num_blocks, source_type
+            )
+            
+            if raw_text_length < 100:
+                logger.warning(
+                    "Parsed content is very short (%d chars). Source type: %s, URL: %s",
+                    raw_text_length, source_type, source_path
+                )
+            
             doc.status = "chunking"
             await self._db.upsert_document(doc)
             await self._db.update_job(job_id, "running", 5, "chunking")
@@ -165,7 +188,11 @@ class IngestPipeline:
             # ── Step 2: Chunk ─────────────────────────────────────────────────
             chunks = self._chunker.chunk_blocks(parsed.blocks, doc.id)
             if not chunks:
-                raise ValueError("No chunks produced from document")
+                raise ValueError(
+                    f"No chunks produced from document (text_len={raw_text_length}, "
+                    f"blocks={num_blocks}, source_type={source_type}). "
+                    f"First 500 chars: {parsed.raw_text[:500] if parsed.raw_text else 'EMPTY'}"
+                )
 
             await self._db.insert_chunks(chunks)
             await self._db.update_document_chunk_count(doc.id, len(chunks))

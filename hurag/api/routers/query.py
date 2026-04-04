@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 
+import litellm
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sse_starlette.sse import EventSourceResponse
@@ -34,8 +35,14 @@ async def query(
 
     # Collect full answer
     answer_parts = []
-    async for token in retriever.answer(body.query, result):
-        answer_parts.append(token)
+    try:
+        async for token in retriever.answer(body.query, result):
+            answer_parts.append(token)
+    except litellm.RateLimitError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="LLM rate limit exceeded. Please retry later.",
+        ) from exc
     answer = "".join(answer_parts)
 
     # Persist to query history
@@ -109,8 +116,15 @@ async def query_stream(
         })}
 
         # Stream LLM answer tokens
-        async for token in retriever.answer(q, result):
-            yield {"event": "token", "data": token}
+        try:
+            async for token in retriever.answer(q, result):
+                yield {"event": "token", "data": token}
+        except litellm.RateLimitError:
+            yield {
+                "event": "error",
+                "data": json.dumps({"code": 429, "message": "LLM rate limit exceeded. Please retry later."}),
+            }
+            return
 
         yield {"event": "done", "data": ""}
 

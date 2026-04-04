@@ -6,7 +6,7 @@ import os
 from functools import lru_cache
 from typing import List
 
-from pydantic import field_validator
+from pydantic import field_validator, Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -65,14 +65,15 @@ class Settings(BaseSettings):
     # ── API ───────────────────────────────────────────────────────────────────
     api_host: str = "0.0.0.0"
     api_port: int = 8000
-    cors_origins: List[str] = ["http://localhost:5173", "http://localhost:3000"]
+    cors_origins_str: str = "http://localhost:5173,http://localhost:3000"
 
-    @field_validator("cors_origins", mode="before")
-    @classmethod
-    def parse_cors(cls, v):
-        if isinstance(v, str):
-            return [o.strip() for o in v.split(",") if o.strip()]
-        return v
+    @computed_field  # type: ignore
+    @property
+    def cors_origins(self) -> List[str]:
+        """Parse comma-separated CORS origins from environment."""
+        if not self.cors_origins_str.strip():
+            return ["http://localhost:5173", "http://localhost:3000"]
+        return [o.strip() for o in self.cors_origins_str.split(",") if o.strip()]
 
 
 @lru_cache(maxsize=1)
